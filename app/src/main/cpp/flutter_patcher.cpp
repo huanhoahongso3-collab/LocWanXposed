@@ -262,22 +262,24 @@ static int my_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen
         if (addr->sa_family == AF_INET) {
             const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
             if (ntohs(sin->sin_port) == 443) {
-                LOGI("Intercepting connect() port 443 → 127.0.0.1:19443");
                 struct sockaddr_in proxy = {};
                 proxy.sin_family = AF_INET;
                 proxy.sin_port = htons(19443);
                 proxy.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                return real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+                int r = real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+                LOGI("Intercepting connect() port 443 → 127.0.0.1:19443 (ret=%d errno=%d)", r, errno);
+                return r;
             }
         } else if (addr->sa_family == AF_INET6) {
             const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)addr;
             if (ntohs(sin6->sin6_port) == 443) {
-                LOGI("Intercepting connect6() port 443 → ::1:19443");
                 struct sockaddr_in6 proxy = {};
                 proxy.sin6_family = AF_INET6;
                 proxy.sin6_port = htons(19443);
                 proxy.sin6_addr = in6addr_loopback;
-                return real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+                int r = real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+                LOGI("Intercepting connect6() port 443 → [::1]:19443 (ret=%d errno=%d)", r, errno);
+                return r;
             }
         }
     }

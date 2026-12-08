@@ -269,16 +269,18 @@ public class MemberMeProxy extends NanoHTTPD {
             MemberMeProxy p4 = new MemberMeProxy("127.0.0.1");
             p4.makeSecure(sslCtx.getServerSocketFactory(), null);
             p4.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
-            Log.i(TAG, "IPv4 proxy started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "IPv4 proxy started on 127.0.0.1:" + PORT
+                + " isAlive=" + p4.isAlive());
         } catch (Exception e) {
-            Log.e(TAG, "IPv4 proxy failed: " + e.getMessage());
+            Log.e(TAG, "IPv4 proxy failed: " + e.getMessage(), e);
         }
         // IPv6 proxy on [::1]:19443 (for Dart happy-eyeballs IPv6 connections)
         try {
             MemberMeProxy p6 = new MemberMeProxy("::1");
             p6.makeSecure(sslCtx.getServerSocketFactory(), null);
             p6.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
-            Log.i(TAG, "IPv6 proxy started on [::1]:" + PORT);
+            Log.i(TAG, "IPv6 proxy started on [::1]:" + PORT
+                + " isAlive=" + p6.isAlive());
         } catch (Exception e) {
             Log.w(TAG, "IPv6 proxy skipped: " + e.getMessage());
         }

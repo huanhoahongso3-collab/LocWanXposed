@@ -9,6 +9,7 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+import java.io.File;
 import java.io.IOException;
 
 public class HookEntry implements IXposedHookLoadPackage {
@@ -49,6 +50,17 @@ public class HookEntry implements IXposedHookLoadPackage {
         }, "locwan-patcher").start();
     }
 
+    private static String findSu() {
+        String[] candidates = {
+            "/system/bin/su", "/system/xbin/su", "/sbin/su",
+            "/su/bin/su", "/data/adb/su"
+        };
+        for (String c : candidates) {
+            if (new File(c).exists()) return c;
+        }
+        return "su"; // fallback, may fail
+    }
+
     /**
      * Redirect api.locket-wan.top:443 to our local proxy on 127.0.0.1:19443.
      * Requires root (available since LSposed requires Magisk).
@@ -61,11 +73,13 @@ public class HookEntry implements IXposedHookLoadPackage {
             // Also handle IPv6 just in case
             "ip6tables -t nat -D OUTPUT -p tcp -d api.locket-wan.top --dport 443 -j REDIRECT --to-port 19443 2>/dev/null || true",
         };
+        String su = findSu();
+        Log.i(TAG, "Using su: " + su);
         for (String rule : rules) {
             try {
-                Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", rule});
+                Process p = Runtime.getRuntime().exec(new String[]{su, "-c", rule});
                 p.waitFor();
-                Log.i(TAG, "iptables: " + rule + " -> " + p.exitValue());
+                Log.i(TAG, "iptables: exit=" + p.exitValue());
             } catch (Exception e) {
                 Log.e(TAG, "iptables error: " + e.getMessage());
             }

@@ -52,6 +52,6 @@ android {
 
 dependencies {
     compileOnly 'de.robv.android.xposed:api:82'
-    implementation 'com.github.NanoHttpd.nanohttpd:nanohttpd:nanohttpd-2.3.1'
+    implementation 'org.nanohttpd:nanohttpd:2.3.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 }

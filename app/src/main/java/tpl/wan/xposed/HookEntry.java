@@ -55,10 +55,18 @@ public class HookEntry implements IXposedHookLoadPackage {
             "/system/bin/su", "/system/xbin/su", "/sbin/su",
             "/su/bin/su", "/data/adb/su"
         };
+        // File.exists() may return false for su due to SELinux; test by exec instead
         for (String c : candidates) {
-            if (new File(c).exists()) return c;
+            try {
+                Process p = Runtime.getRuntime().exec(new String[]{c, "-c", "exit 0"});
+                int exit = p.waitFor();
+                Log.i(TAG, "su candidate " + c + " exit=" + exit);
+                if (exit == 0) return c;
+            } catch (IOException ignored) {
+                // exec failed — not this path
+            } catch (Exception ignored) {}
         }
-        return "su"; // fallback, may fail
+        return "su";
     }
 
     /**

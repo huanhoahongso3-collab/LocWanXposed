@@ -31,17 +31,16 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     private void onAppCreated(Context ctx) {
-        // Patch libflutter.so on a background thread (flutter engine must be mapped first).
-        // findAndPatch() also installs the connect() GOT hook that redirects port 443
-        // to our local TLS proxy on 127.0.0.1:19443, eliminating the need for iptables.
+        // Start proxy immediately — fast with embedded PKCS12, no keygen delay.
+        // connect() hook fires ~500ms later; proxy must be ready before first connection.
+        new Thread(MemberMeProxy::startProxy, "locwan-proxy").start();
+
+        // Patch BoringSSL + install connect() GOT hook after 300ms
+        // (flutter engine needs to fully map libflutter.so first).
         new Thread(() -> {
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException ignored) {}
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
             FlutterPatcher.patch();
-            if (FlutterPatcher.isPatched()) {
-                MemberMeProxy.startProxy();
-            } else {
+            if (!FlutterPatcher.isPatched()) {
                 Log.w(TAG, "BoringSSL patch failed — /member/me hook inactive");
             }
         }, "locwan-patcher").start();

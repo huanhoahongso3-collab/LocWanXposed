@@ -39,18 +39,27 @@ public class FlutterPatcher {
         }
     }
 
+    private static int patchAttempts = 0;
+
     public static void patch() {
         if (patched) return;
+        patchAttempts++;
+        Log.d(TAG, "patch() attempt #" + patchAttempts);
         try {
             long result = findAndPatch();
             if (result >= 0) {
-                Log.i(TAG, "BoringSSL patched at offset 0x" + Long.toHexString(result));
+                Log.i(TAG, "BoringSSL patched at offset 0x" + Long.toHexString(result)
+                    + " (attempt #" + patchAttempts + ")");
                 patched = true;
             } else {
-                Log.e(TAG, "Patch failed, code=" + result);
+                // Only log every 5th failure to avoid flooding
+                if (patchAttempts % 5 == 1) {
+                    Log.w(TAG, "patch() attempt #" + patchAttempts + " returned code=" + result
+                        + " (libflutter.so may not be mapped yet)");
+                }
             }
         } catch (Throwable t) {
-            Log.e(TAG, "Patch error: " + t.getMessage());
+            Log.e(TAG, "patch() attempt #" + patchAttempts + " threw: " + t.getMessage(), t);
         }
     }
 

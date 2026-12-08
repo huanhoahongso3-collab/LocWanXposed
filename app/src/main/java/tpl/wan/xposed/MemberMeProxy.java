@@ -207,42 +207,56 @@ public class MemberMeProxy extends NanoHTTPD {
         Map<String, String> headers = session.getHeaders();
         String method = session.getMethod().name();
 
-        Log.i(TAG, method + " " + uri);
+        Log.i(TAG, ">>> REQUEST: " + method + " " + uri);
+        Log.d(TAG, "  Headers: " + headers.toString());
 
         // Forward to real server
         try {
             OkHttpForwarder fwd = new OkHttpForwarder(TARGET_HOST, session);
             String body = fwd.forward();
 
+            Log.d(TAG, "  Raw response (" + body.length() + " chars): "
+                + body.substring(0, Math.min(500, body.length())));
+
             if (uri.equals("/member/me") || uri.startsWith("/member/me?")) {
-                body = patchMemberMe(body);
-                Log.i(TAG, "Patched /member/me response");
+                Log.i(TAG, "  /member/me hit — patching JSON");
+                String patched = patchMemberMe(body);
+                Log.i(TAG, "  Patched response: " + patched.substring(0, Math.min(500, patched.length())));
+                return newFixedLengthResponse(Response.Status.OK, "application/json", patched);
             }
 
             return newFixedLengthResponse(Response.Status.OK, "application/json", body);
         } catch (Exception e) {
-            Log.e(TAG, "Proxy error: " + e.getMessage());
+            Log.e(TAG, "Proxy error on " + method + " " + uri + ": " + e, e);
             return newFixedLengthResponse(
                 Response.Status.INTERNAL_ERROR, "text/plain", e.getMessage());
         }
     }
 
     private String patchMemberMe(String originalJson) {
+        Log.d(TAG, "patchMemberMe input: " + originalJson.substring(0, Math.min(800, originalJson.length())));
         try {
             JSONObject root = new JSONObject(originalJson);
+            Log.d(TAG, "  root keys: " + root.keys().toString());
             JSONObject membership = root.optJSONObject("membership");
             if (membership == null) {
+                Log.w(TAG, "  'membership' key missing — creating it");
                 membership = new JSONObject();
                 root.put("membership", membership);
+            } else {
+                Log.d(TAG, "  existing membership: " + membership.toString());
             }
             membership.put("name", "VIP");
             membership.put("plan", "vip");
             membership.put("status", "active");
             membership.put("daysRemaining", 999);
             membership.put("expiresAt", "2099-12-31T23:59:59.000Z");
-            return root.toString();
+            String result = root.toString();
+            Log.i(TAG, "  patchMemberMe OK, result snippet: " + result.substring(0, Math.min(300, result.length())));
+            return result;
         } catch (JSONException e) {
-            Log.e(TAG, "JSON patch failed: " + e.getMessage());
+            Log.e(TAG, "JSON patch failed: " + e.getMessage(), e);
+            Log.e(TAG, "  failing JSON was: " + originalJson.substring(0, Math.min(300, originalJson.length())));
             return originalJson;
         }
     }

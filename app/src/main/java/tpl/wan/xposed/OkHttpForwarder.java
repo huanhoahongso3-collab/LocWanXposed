@@ -1,5 +1,7 @@
 package tpl.wan.xposed;
 
+import android.util.Log;
+
 import fi.iki.elonen.NanoHTTPD;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -14,6 +16,7 @@ import java.io.InputStream;
 
 /** Forwards a NanoHTTPD session to the real HTTPS server, skipping cert validation. */
 public class OkHttpForwarder {
+    private static final String TAG = "OkHttpForwarder";
     private final String host;
     private final NanoHTTPD.IHTTPSession session;
     private static final OkHttpClient client = buildTrustAllClient();
@@ -28,6 +31,8 @@ public class OkHttpForwarder {
         String query = session.getQueryParameterString();
         if (query != null && !query.isEmpty()) url += "?" + query;
 
+        Log.i(TAG, "Forwarding " + session.getMethod().name() + " → " + url);
+
         Request.Builder rb = new Request.Builder().url(url);
 
         // Forward original headers (minus host)
@@ -35,20 +40,31 @@ public class OkHttpForwarder {
             String k = e.getKey().toLowerCase();
             if (k.equals("host") || k.equals("content-length")) continue;
             rb.header(e.getKey(), e.getValue());
+            Log.d(TAG, "  fwd header: " + k + ": " + e.getValue());
         }
+        // Ensure Host matches target server
+        rb.header("Host", host);
+        Log.d(TAG, "  host overridden to: " + host);
 
         String method = session.getMethod().name();
         if (method.equals("POST") || method.equals("PUT") || method.equals("PATCH")) {
             InputStream is = session.getInputStream();
             byte[] body = is.readAllBytes();
             String ct = session.getHeaders().getOrDefault("content-type", "application/json");
+            Log.d(TAG, "  request body (" + body.length + " bytes, ct=" + ct + ")");
             rb.method(method, RequestBody.create(body, MediaType.parse(ct)));
         } else {
             rb.method(method, null);
         }
 
         try (Response response = client.newCall(rb.build()).execute()) {
-            return response.body() != null ? response.body().string() : "{}";
+            int code = response.code();
+            String bodyStr = response.body() != null ? response.body().string() : "{}";
+            Log.i(TAG, "  upstream HTTP " + code + " body-len=" + bodyStr.length());
+            if (code != 200) {
+                Log.w(TAG, "  non-200 upstream, body: " + bodyStr.substring(0, Math.min(300, bodyStr.length())));
+            }
+            return bodyStr;
         }
     }
 

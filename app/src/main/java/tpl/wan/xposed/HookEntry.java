@@ -28,7 +28,9 @@ public class HookEntry implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
-        Log.i(TAG, "Hooking " + TARGET_PKG);
+        Log.i(TAG, "=== LocWanXposed loaded into " + TARGET_PKG + " ===");
+        Log.i(TAG, "  classLoader=" + lpparam.classLoader);
+        Log.i(TAG, "  appInfo=" + lpparam.appInfo);
 
         hookTrustManagerFactory();
 
@@ -54,19 +56,28 @@ public class HookEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     TrustManager[] orig = (TrustManager[]) param.getResult();
-                    if (orig == null || orig.length == 0) return;
+                    Log.d(TAG, "getTrustManagers() called — orig count=" + (orig == null ? "null" : orig.length));
+                    if (orig == null || orig.length == 0) {
+                        Log.w(TAG, "  no TrustManagers to wrap, skipping");
+                        return;
+                    }
                     X509Certificate proxyCert = getProxyCert();
-                    if (proxyCert == null) return;
+                    if (proxyCert == null) {
+                        Log.e(TAG, "  proxyCert is null — PKCS12 load failed earlier");
+                        return;
+                    }
+                    Log.d(TAG, "  proxyCert subject=" + proxyCert.getSubjectDN());
                     TrustManager[] wrapped = new TrustManager[orig.length];
                     for (int i = 0; i < orig.length; i++) {
                         if (orig[i] instanceof X509TrustManager) {
                             wrapped[i] = wrapTm((X509TrustManager) orig[i], proxyCert);
+                            Log.d(TAG, "  wrapped TrustManager[" + i + "]: " + orig[i].getClass().getName());
                         } else {
                             wrapped[i] = orig[i];
                         }
                     }
                     param.setResult(wrapped);
-                    Log.i(TAG, "TrustManager wrapped — proxy cert injected");
+                    Log.i(TAG, "TrustManager wrapped — proxy cert injected (" + wrapped.length + " managers)");
                 }
             }
         );
@@ -122,18 +133,22 @@ public class HookEntry implements IXposedHookLoadPackage {
     }
 
     private void onAppCreated(Context ctx) {
+        Log.i(TAG, "onAppCreated — starting proxy thread");
         // Start proxy immediately — embedded PKCS12 is fast, no keygen delay.
         new Thread(MemberMeProxy::startProxy, "locwan-proxy").start();
 
+        Log.i(TAG, "onAppCreated — starting FlutterPatcher poll thread");
         // Poll for libflutter.so load every 50ms (max 2s).
-        // libflutter.so maps at ~260ms; Flutter connects at ~800ms.
         new Thread(() -> {
             for (int i = 0; i < 40; i++) {
                 try { Thread.sleep(50); } catch (InterruptedException ignored) {}
                 FlutterPatcher.patch();
-                if (FlutterPatcher.isPatched()) return;
+                if (FlutterPatcher.isPatched()) {
+                    Log.i(TAG, "BoringSSL patched on attempt " + (i + 1));
+                    return;
+                }
             }
-            Log.w(TAG, "BoringSSL patch failed after 2s — /member/me hook inactive");
+            Log.e(TAG, "BoringSSL patch FAILED after 40 attempts (2s) — SSL interception inactive");
         }, "locwan-patcher").start();
     }
 }

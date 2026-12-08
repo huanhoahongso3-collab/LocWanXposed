@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -317,8 +318,8 @@ static void** find_got_entry_dynamic(uintptr_t base, const char* sym_name) {
         const char* name = strtab + symtab[sym_idx].st_name;
         if (strcmp(name, sym_name) == 0) {
             void** got = (void**)(base + jmprel[i].r_offset);
-            LOGI("GOT '%s' @ base+0x%lx (slot=%p cur=%p)",
-                 sym_name, jmprel[i].r_offset, (void*)got, *got);
+            LOGI("GOT '%s' @ base+0x%llx (slot=%p cur=%p)",
+                 sym_name, (unsigned long long)jmprel[i].r_offset, (void*)got, *got);
             return got;
         }
     }

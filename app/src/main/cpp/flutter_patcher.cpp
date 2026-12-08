@@ -86,23 +86,22 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
 
     LOGI("EH frame: %u functions", fde_count);
 
-    // Find .text section bounds via section headers
+    // Find .text bounds via executable PT_LOAD segment.
+    // Section headers are NOT mapped into memory at runtime (Android only maps
+    // PT_LOAD segments), so using base+e_shoff crashes. Use phdr instead.
     uintptr_t text_start = 0, text_end = 0;
-    if (ehdr->e_shoff) {
-        auto* shdr = (Elf64_Shdr*)(base + ehdr->e_shoff);
-        auto* shstr = (char*)(base + shdr[ehdr->e_shstrndx].sh_offset);
-        for (int i = 0; i < ehdr->e_shnum; i++) {
-            if (strcmp(shstr + shdr[i].sh_name, ".text") == 0) {
-                text_start = base + shdr[i].sh_addr;
-                text_end   = text_start + shdr[i].sh_size;
-                break;
-            }
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_LOAD && (phdr[i].p_flags & PF_X)) {
+            text_start = base + phdr[i].p_vaddr;
+            text_end   = text_start + phdr[i].p_filesz;
+            break;
         }
     }
     if (!text_start) {
-        LOGE("No .text section");
+        LOGE("No executable PT_LOAD segment");
         return 0;
     }
+    LOGI(".text: 0x%lx - 0x%lx", text_start, text_end);
 
     // Determine safe table bounds — don't read past the EH frame program header
     uintptr_t table_end = 0;

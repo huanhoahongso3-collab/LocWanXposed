@@ -17,11 +17,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Setup NDK
-        run: echo "y" | sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+        run: |
+          echo "y" | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager \
+            "ndk;26.1.10909125" "cmake;3.22.1" || \
+          echo "y" | $ANDROID_SDK_ROOT/cmdline-tools/16.0/bin/sdkmanager \
+            "ndk;26.1.10909125" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/26.1.10909125" >> $GITHUB_ENV
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew

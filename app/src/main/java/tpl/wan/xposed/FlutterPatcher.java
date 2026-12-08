@@ -8,19 +8,25 @@ public class FlutterPatcher {
 
     static {
         boolean loaded = false;
-        // Try loading by absolute path from the module APK's lib directory first.
-        // System.loadLibrary resolves against the target app's native paths, not ours.
+        // getCodeSource() is null in Xposed context. Parse the module APK path
+        // from the classloader's toString() — it contains "module=<path>/base.apk".
         try {
-            String apkPath = FlutterPatcher.class.getProtectionDomain()
-                    .getCodeSource().getLocation().getPath();
-            Log.i(TAG, "Module APK path: " + apkPath);
-            String soPath = apkPath.replace("base.apk", "lib/arm64/libflutter_patcher.so");
-            Log.i(TAG, "Trying System.load: " + soPath);
-            System.load(soPath);
-            loaded = true;
-            Log.i(TAG, "Loaded native lib via absolute path");
+            String cl = FlutterPatcher.class.getClassLoader().toString();
+            int mStart = cl.indexOf("module=");
+            if (mStart >= 0) {
+                int mEnd = cl.indexOf(",", mStart);
+                if (mEnd < 0) mEnd = cl.indexOf("]", mStart);
+                String apkPath = cl.substring(mStart + 7, mEnd).trim();
+                Log.i(TAG, "Module APK: " + apkPath);
+                String moduleDir = apkPath.substring(0, apkPath.lastIndexOf("/") + 1);
+                String soPath = moduleDir + "lib/arm64/libflutter_patcher.so";
+                Log.i(TAG, "Loading .so from: " + soPath);
+                System.load(soPath);
+                loaded = true;
+                Log.i(TAG, "Loaded native lib via module dir");
+            }
         } catch (Throwable e) {
-            Log.w(TAG, "Absolute path load failed: " + e.getMessage());
+            Log.w(TAG, "Module dir load failed: " + e.getMessage());
         }
         if (!loaded) {
             try {

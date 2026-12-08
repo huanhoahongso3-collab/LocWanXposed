@@ -263,7 +263,7 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
             LOGI("ssl_verify_peer_cert patched OK (offset=0x%lx)", best_peer_candidate - base);
         }
     } else {
-        LOGW("ssl_verify_peer_cert candidate not found — Dart custom_verify path unpatched");
+        LOGE("ssl_verify_peer_cert candidate not found — Dart custom_verify path unpatched");
     }
 
     return best_candidate;

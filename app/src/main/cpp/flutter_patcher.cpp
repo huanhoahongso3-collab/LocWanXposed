@@ -104,24 +104,45 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
         return 0;
     }
 
+    // Determine safe table bounds — don't read past the EH frame program header
+    uintptr_t table_end = 0;
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == 0x6474e550) {
+            table_end = base + phdr[i].p_vaddr + phdr[i].p_memsz;
+            break;
+        }
+    }
+    if (!table_end) table_end = table_vaddr + (uintptr_t)fde_count * 8 + 64;
+
     uintptr_t best_candidate = 0;
     int best_score = 0;
 
     for (uint32_t i = 0; i < fde_count && i < 100000; i++) {
-        int32_t pc_rel = *(int32_t*)(table + i * 8);
+        uintptr_t entry_ptr = (uintptr_t)(table + i * 8);
+        // Bounds check: don't read past end of EH frame mapping
+        if (entry_ptr + 8 > table_end) break;
+
+        int32_t pc_rel = *(int32_t*)entry_ptr;
         uintptr_t entry_vaddr = table_vaddr + i * 8;
         uintptr_t func_addr = entry_vaddr + pc_rel;
 
+        // Must be strictly within .text
         if (func_addr < text_start || func_addr >= text_end) continue;
 
-        // Get function size (next entry's address - this address)
+        // Get function size from next entry — with bounds check
         uintptr_t func_end = text_end;
-        if (i + 1 < fde_count) {
-            int32_t next_pc_rel = *(int32_t*)(table + (i+1) * 8);
+        uintptr_t next_entry_ptr = entry_ptr + 8;
+        if (i + 1 < fde_count && next_entry_ptr + 8 <= table_end) {
+            int32_t next_pc_rel = *(int32_t*)next_entry_ptr;
             uintptr_t next_vaddr = table_vaddr + (i+1) * 8;
-            func_end = next_vaddr + next_pc_rel;
+            uintptr_t next_addr = next_vaddr + next_pc_rel;
+            if (next_addr > func_addr && next_addr <= text_end)
+                func_end = next_addr;
         }
         uint32_t func_size = (uint32_t)(func_end - func_addr);
+        // Clamp to stay inside .text
+        if (func_addr + func_size > text_end)
+            func_size = (uint32_t)(text_end - func_addr);
 
         // ssl_crypto_x509_session_verify_cert_chain is 150-600 bytes
         if (func_size < 100 || func_size > 800) continue;
@@ -185,7 +206,7 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_quang2k6_locwanxposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
+Java_tpl_wan_xposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
     // Get libflutter.so base from /proc/self/maps
     uintptr_t base = get_module_base("libflutter.so");
     if (!base) {

@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.quang2k6.locwanxposed'
+    namespace "tpl.wan.xposed"
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.quang2k6.locwanxposed"
+        applicationId "tpl.wan.xposed"
         minSdk 28
         targetSdk 34
         versionCode 1

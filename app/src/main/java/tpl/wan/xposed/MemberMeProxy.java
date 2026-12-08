@@ -1,4 +1,4 @@
-package com.quang2k6.locwanxposed;
+package tpl.wan.xposed;
 
 import android.app.Service;
 import android.content.Intent;

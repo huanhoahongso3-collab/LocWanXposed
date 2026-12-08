@@ -246,6 +246,7 @@ public class MemberMeProxy extends NanoHTTPD {
             } else {
                 Log.d(TAG, "  existing membership: " + membership.toString());
             }
+            membership.put("isVip", true);
             membership.put("name", "VIP");
             membership.put("plan", "vip");
             membership.put("status", "active");

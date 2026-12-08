@@ -237,18 +237,10 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
              best_peer_candidate, best_peer_score, best_peer_candidate - base);
     }
 
-    // Patch ssl_verify_peer_cert first (more likely to be on Dart's code path).
-    // Then patch ssl_crypto_x509_session_verify_cert_chain as a fallback.
-    if (best_peer_candidate && best_peer_candidate != best_candidate && best_peer_score >= 35) {
-        if (make_writable((void*)best_peer_candidate, 8)) {
-            write_ret_zero((void*)best_peer_candidate);
-            make_executable((void*)best_peer_candidate, 8);
-            LOGI("Patched ssl_verify_peer_cert at 0x%lx (offset=0x%lx)",
-                 best_peer_candidate, best_peer_candidate - base);
-        } else {
-            LOGE("mprotect failed for ssl_verify_peer_cert");
-        }
-    }
+    // NOTE: Secondary ssl_verify_peer_cert patch disabled — heuristic score=35
+    // is not reliable enough and patching the wrong function corrupts Dart state.
+    // The primary ssl_crypto_x509 patch covers the x509 path.
+    // We handle Dart's custom_verify path differently (see proxy cert approach).
 
     return best_candidate;
 }

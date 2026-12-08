@@ -4,6 +4,15 @@ import android.app.Application;
 import android.content.Context;
 import android.util.Log;
 
+import java.io.ByteArrayInputStream;
+import java.security.KeyStore;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
@@ -13,31 +22,111 @@ public class HookEntry implements IXposedHookLoadPackage {
     private static final String TAG = "LocWanHook";
     private static final String TARGET_PKG = "com.quang2k6.locketwan";
 
+    // Loaded once from PROXY_P12; used to inject our cert into Dart's trust store.
+    private static volatile X509Certificate sProxyCert;
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
         Log.i(TAG, "Hooking " + TARGET_PKG);
+
+        hookTrustManagerFactory();
 
         XposedHelpers.findAndHookMethod(
             Application.class, "onCreate",
             new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    Context ctx = (Context) param.thisObject;
-                    onAppCreated(ctx);
+                    onAppCreated((Context) param.thisObject);
                 }
             }
         );
     }
 
+    // Hook TrustManagerFactory.getTrustManagers() so Dart's JNI cert-store
+    // initialization picks up our proxy cert as a trusted root.
+    // Dart calls this via JNI to build BoringSSL's X509_STORE; without it
+    // our self-signed proxy cert would fail cert chain verification.
+    private void hookTrustManagerFactory() {
+        XposedHelpers.findAndHookMethod(
+            TrustManagerFactory.class, "getTrustManagers",
+            new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    TrustManager[] orig = (TrustManager[]) param.getResult();
+                    if (orig == null || orig.length == 0) return;
+                    X509Certificate proxyCert = getProxyCert();
+                    if (proxyCert == null) return;
+                    TrustManager[] wrapped = new TrustManager[orig.length];
+                    for (int i = 0; i < orig.length; i++) {
+                        if (orig[i] instanceof X509TrustManager) {
+                            wrapped[i] = wrapTm((X509TrustManager) orig[i], proxyCert);
+                        } else {
+                            wrapped[i] = orig[i];
+                        }
+                    }
+                    param.setResult(wrapped);
+                    Log.i(TAG, "TrustManager wrapped — proxy cert injected");
+                }
+            }
+        );
+    }
+
+    private static X509Certificate getProxyCert() {
+        if (sProxyCert != null) return sProxyCert;
+        try {
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            ks.load(new ByteArrayInputStream(MemberMeProxy.PROXY_P12),
+                    MemberMeProxy.P12_PASS);
+            java.util.Enumeration<String> aliases = ks.aliases();
+            if (aliases.hasMoreElements()) {
+                sProxyCert = (X509Certificate) ks.getCertificate(aliases.nextElement());
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to load proxy cert: " + e.getMessage());
+        }
+        return sProxyCert;
+    }
+
+    private static X509TrustManager wrapTm(final X509TrustManager orig,
+                                             final X509Certificate proxyCert) {
+        return new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String auth)
+                    throws CertificateException {
+                orig.checkClientTrusted(chain, auth);
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String auth)
+                    throws CertificateException {
+                // Trust our proxy cert without further checks
+                if (chain != null) {
+                    for (X509Certificate cert : chain) {
+                        if (cert.equals(proxyCert)) return;
+                    }
+                }
+                orig.checkServerTrusted(chain, auth);
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                // Dart calls getAcceptedIssuers() to populate BoringSSL's X509_STORE.
+                // Include our proxy cert so Dart treats it as a trusted root.
+                X509Certificate[] sys = orig.getAcceptedIssuers();
+                X509Certificate[] all = Arrays.copyOf(sys, sys.length + 1);
+                all[sys.length] = proxyCert;
+                return all;
+            }
+        };
+    }
+
     private void onAppCreated(Context ctx) {
-        // Start proxy immediately — fast with embedded PKCS12, no keygen delay.
-        // connect() hook fires ~500ms later; proxy must be ready before first connection.
+        // Start proxy immediately — embedded PKCS12 is fast, no keygen delay.
         new Thread(MemberMeProxy::startProxy, "locwan-proxy").start();
 
-        // Poll until libflutter.so is mapped and patched (max 2s, every 50ms).
-        // libflutter.so loads at ~200-500ms after app start; Flutter connects
-        // at ~600ms, so we need the hook installed before that.
+        // Poll for libflutter.so load every 50ms (max 2s).
+        // libflutter.so maps at ~260ms; Flutter connects at ~800ms.
         new Thread(() -> {
             for (int i = 0; i < 40; i++) {
                 try { Thread.sleep(50); } catch (InterruptedException ignored) {}

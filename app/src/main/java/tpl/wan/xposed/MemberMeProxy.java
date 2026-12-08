@@ -27,11 +27,12 @@ public class MemberMeProxy extends NanoHTTPD {
     private static final String TAG = "MemberMeProxy";
     private static final int PORT = 19443;
     private static final String TARGET_HOST = "api.locket-wan.top";
-    private static final char[] P12_PASS = "locwan".toCharArray();
+    static final char[] P12_PASS = "locwan".toCharArray();
 
     // Pre-generated RSA-2048 self-signed PKCS12 cert for api.locket-wan.top (valid 2024-2034).
     // BoringSSL cert check is patched to skip validation, so any cert works.
-    private static final byte[] PROXY_P12 = {
+    // package-visible so HookEntry can build a TrustManager from the same cert
+    static final byte[] PROXY_P12 = {
         48, -126, 10, 22, 2, 1, 3, 48, -126, 9, -52, 6, 9, 42, -122, 72,
         -122, -9, 13, 1, 7, 1, -96, -126, 9, -67, 4, -126, 9, -71, 48, -126,
         9, -75, 48, -126, 3, -6, 6, 9, 42, -122, 72, -122, -9, 13, 1, 7,

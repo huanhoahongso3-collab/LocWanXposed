@@ -25,9 +25,9 @@ static bool make_executable(void* addr, size_t len) {
     return mprotect((void*)pg, len + getpagesize(), PROT_READ|PROT_EXEC) == 0;
 }
 
-static void write_ret_zero(void* target) {
+static void write_ret_one(void* target) {
     uint32_t patch[2] = {
-        0x52800000, // MOVZ W0, #0  (ssl_verify_ok)
+        0x52800020, // MOV W0, #1  — ssl_crypto_x509_session_verify_cert_chain returns 1 = OK
         0xD65F03C0  // RET
     };
     memcpy(target, patch, sizeof(patch));
@@ -394,7 +394,7 @@ Java_tpl_wan_xposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
         LOGE("mprotect failed");
         return -3;
     }
-    write_ret_zero(target);
+    write_ret_one(target);
     make_executable(target, 8);
 
     LOGI("Patched ssl_crypto_x509_session_verify_cert_chain at %p", target);

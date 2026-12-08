@@ -1,0 +1,65 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup NDK
+        run: echo "y" | sdkmanager "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Decode keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > keystore.jks
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+
+      - name: Get version info
+        id: version
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DATE=$(date +'%Y%m%d-%H%M')
+          echo "tag=dev-prerelease" >> $GITHUB_OUTPUT
+          echo "name=Dev Build ${DATE} (${SHORT_SHA})" >> $GITHUB_OUTPUT
+          echo "apk=app/build/outputs/apk/release/app-release.apk" >> $GITHUB_OUTPUT
+
+      - name: Delete existing prerelease tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete dev-prerelease --yes 2>/dev/null || true
+          git push origin :refs/tags/dev-prerelease 2>/dev/null || true
+
+      - name: Create prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create dev-prerelease \
+            --prerelease \
+            --title "${{ steps.version.outputs.name }}" \
+            --notes "Automated dev build from commit ${{ github.sha }}" \
+            "${{ steps.version.outputs.apk }}#LocWanXposed.apk"

@@ -1,0 +1,238 @@
+#include <jni.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <elf.h>
+
+#define TAG "LocWanPatcher"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+static bool make_writable(void* addr, size_t len) {
+    uintptr_t pg = (uintptr_t)addr & ~(getpagesize()-1);
+    return mprotect((void*)pg, len + getpagesize(), PROT_READ|PROT_WRITE|PROT_EXEC) == 0;
+}
+
+static bool make_executable(void* addr, size_t len) {
+    uintptr_t pg = (uintptr_t)addr & ~(getpagesize()-1);
+    return mprotect((void*)pg, len + getpagesize(), PROT_READ|PROT_EXEC) == 0;
+}
+
+static void write_ret_zero(void* target) {
+    uint32_t patch[2] = {
+        0x52800000, // MOVZ W0, #0  (ssl_verify_ok)
+        0xD65F03C0  // RET
+    };
+    memcpy(target, patch, sizeof(patch));
+    __builtin___clear_cache(target, (char*)target + sizeof(patch));
+}
+
+// Get base address of a loaded .so from /proc/self/maps
+static uintptr_t get_module_base(const char* name) {
+    char line[512];
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, name) && strstr(line, "r-xp")) {
+            uintptr_t base = 0;
+            sscanf(line, "%lx", &base);
+            fclose(fp);
+            return base;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+// Parse EH frame header to enumerate all function start addresses.
+// Returns the ssl_crypto_x509_session_verify_cert_chain candidate offset
+// by scoring each function in the .text range.
+static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
+    auto* ehdr = (Elf64_Ehdr*)base;
+    if (memcmp(ehdr->e_ident, ELFMAG, 4) != 0) {
+        LOGE("Not a valid ELF");
+        return 0;
+    }
+
+    // Find .eh_frame_hdr program header (PT_GNU_EH_FRAME = 0x6474e550)
+    auto* phdr = (Elf64_Phdr*)(base + ehdr->e_phoff);
+    uintptr_t eh_frame_hdr = 0;
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == 0x6474e550) {
+            eh_frame_hdr = base + phdr[i].p_vaddr;
+            break;
+        }
+    }
+    if (!eh_frame_hdr) {
+        LOGE("No PT_GNU_EH_FRAME");
+        return 0;
+    }
+
+    // Parse EH frame header
+    uint8_t* p = (uint8_t*)eh_frame_hdr;
+    // version(1) + eh_frame_ptr_enc(1) + fde_count_enc(1) + table_enc(1)
+    p += 4;
+    // skip eh_frame_ptr (4 bytes, pcrel sdata4)
+    p += 4;
+    // fde_count (4 bytes, udata4)
+    uint32_t fde_count = *(uint32_t*)p; p += 4;
+    // table starts here - each entry is (initial_pc_pcrel_sdata4, fde_ptr_pcrel_sdata4)
+    uint8_t* table = p;
+    uintptr_t table_vaddr = (uintptr_t)table;
+
+    LOGI("EH frame: %u functions", fde_count);
+
+    // Find .text section bounds via section headers
+    uintptr_t text_start = 0, text_end = 0;
+    if (ehdr->e_shoff) {
+        auto* shdr = (Elf64_Shdr*)(base + ehdr->e_shoff);
+        auto* shstr = (char*)(base + shdr[ehdr->e_shstrndx].sh_offset);
+        for (int i = 0; i < ehdr->e_shnum; i++) {
+            if (strcmp(shstr + shdr[i].sh_name, ".text") == 0) {
+                text_start = base + shdr[i].sh_addr;
+                text_end   = text_start + shdr[i].sh_size;
+                break;
+            }
+        }
+    }
+    if (!text_start) {
+        LOGE("No .text section");
+        return 0;
+    }
+
+    uintptr_t best_candidate = 0;
+    int best_score = 0;
+
+    for (uint32_t i = 0; i < fde_count && i < 100000; i++) {
+        int32_t pc_rel = *(int32_t*)(table + i * 8);
+        uintptr_t entry_vaddr = table_vaddr + i * 8;
+        uintptr_t func_addr = entry_vaddr + pc_rel;
+
+        if (func_addr < text_start || func_addr >= text_end) continue;
+
+        // Get function size (next entry's address - this address)
+        uintptr_t func_end = text_end;
+        if (i + 1 < fde_count) {
+            int32_t next_pc_rel = *(int32_t*)(table + (i+1) * 8);
+            uintptr_t next_vaddr = table_vaddr + (i+1) * 8;
+            func_end = next_vaddr + next_pc_rel;
+        }
+        uint32_t func_size = (uint32_t)(func_end - func_addr);
+
+        // ssl_crypto_x509_session_verify_cert_chain is 150-600 bytes
+        if (func_size < 100 || func_size > 800) continue;
+
+        // Score this function
+        int score = 0;
+        int bl_count = 0;
+        bool has_ret0 = false, has_ret1 = false;
+
+        uint32_t* code = (uint32_t*)func_addr;
+        uint32_t n_insns = func_size / 4;
+
+        for (uint32_t j = 0; j < n_insns; j++) {
+            uint32_t instr = code[j];
+
+            // BL (branch-link / call)
+            if ((instr & 0xFC000000) == 0x94000000) bl_count++;
+
+            // RET
+            if (instr == 0xD65F03C0 && j > 0) {
+                uint32_t prev = code[j-1];
+                // MOVZ W0, #0  or  MOV W0, WZR
+                if (prev == 0x52800000 || prev == 0x2A1F03E0) has_ret0 = true;
+                // MOVZ W0, #1
+                if (prev == 0x52800020) has_ret1 = true;
+                // Also check 2 instructions back
+                if (j > 1) {
+                    uint32_t prev2 = code[j-2];
+                    if (prev2 == 0x52800000 || prev2 == 0x2A1F03E0) has_ret0 = true;
+                    if (prev2 == 0x52800020) has_ret1 = true;
+                }
+            }
+        }
+
+        if (has_ret0) score += 10;
+        if (has_ret1) score += 10;
+        if (bl_count >= 3) score += 5;
+        if (bl_count >= 5) score += 5;
+        if (func_size >= 150 && func_size <= 500) score += 3;
+
+        // The function takes (SSL_SESSION*, SSL_HANDSHAKE*, uint8_t*)
+        // First instruction often loads from X0 (session->x509_chain)
+        if (n_insns > 0) {
+            uint32_t first = code[0];
+            // LDR X8, [X0, #N]  or similar load from X0
+            if ((first & 0xFFC0001F) == 0xF9400008 ||
+                (first & 0xFFC0001F) == 0xB9400008) score += 2;
+        }
+
+        if (score > best_score) {
+            best_score = score;
+            best_candidate = func_addr;
+        }
+    }
+
+    if (best_candidate) {
+        LOGI("Best SSL verify candidate: 0x%lx (score=%d, offset=0x%lx)",
+             best_candidate, best_score, best_candidate - base);
+    }
+    return best_candidate;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_quang2k6_locwanxposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
+    // Get libflutter.so base from /proc/self/maps
+    uintptr_t base = get_module_base("libflutter.so");
+    if (!base) {
+        // Try the app's private lib path
+        base = get_module_base("flutter.so");
+    }
+    if (!base) {
+        LOGE("libflutter.so not found in maps");
+        return -1;
+    }
+    LOGI("libflutter.so base: 0x%lx", base);
+
+    // Try dlsym first (debug builds)
+    void* handle = dlopen("libflutter.so", RTLD_NOLOAD | RTLD_NOW);
+    void* target = handle ? dlsym(handle, "ssl_crypto_x509_session_verify_cert_chain") : nullptr;
+
+    if (!target) {
+        // Release build: scan via EH frame
+        // Estimate map size from /proc/self/maps
+        char line[512];
+        FILE* fp = fopen("/proc/self/maps", "r");
+        uintptr_t map_end = base;
+        if (fp) {
+            while (fgets(line, sizeof(line), fp)) {
+                uintptr_t s, e;
+                if (sscanf(line, "%lx-%lx", &s, &e) == 2 && s >= base) {
+                    if (e > map_end) map_end = e;
+                    if (s > base + 0x2000000) break; // stop after 32MB
+                }
+            }
+            fclose(fp);
+        }
+        target = (void*)find_ssl_verify_via_ehframe(base, map_end - base);
+    }
+
+    if (!target) {
+        LOGE("SSL verify function not found");
+        return -2;
+    }
+
+    if (!make_writable(target, 8)) {
+        LOGE("mprotect failed");
+        return -3;
+    }
+    write_ret_zero(target);
+    make_executable(target, 8);
+
+    LOGI("Patched ssl_crypto_x509_session_verify_cert_chain at %p", target);
+    return (jlong)((uintptr_t)target - base); // return offset for logging
+}

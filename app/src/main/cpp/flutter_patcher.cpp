@@ -28,7 +28,7 @@ static void write_ret_zero(void* target) {
         0xD65F03C0  // RET
     };
     memcpy(target, patch, sizeof(patch));
-    __builtin___clear_cache(target, (char*)target + sizeof(patch));
+    __builtin___clear_cache((char*)target, (char*)target + sizeof(patch));
 }
 
 // Get base address of a loaded .so from /proc/self/maps

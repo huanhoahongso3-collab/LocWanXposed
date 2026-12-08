@@ -38,7 +38,7 @@ public class HookEntry implements IXposedHookLoadPackage {
         // Patch BoringSSL + install connect() GOT hook after 300ms
         // (flutter engine needs to fully map libflutter.so first).
         new Thread(() -> {
-            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+            try { Thread.sleep(600); } catch (InterruptedException ignored) {}
             FlutterPatcher.patch();
             if (!FlutterPatcher.isPatched()) {
                 Log.w(TAG, "BoringSSL patch failed — /member/me hook inactive");

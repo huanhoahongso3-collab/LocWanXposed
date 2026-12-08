@@ -117,20 +117,22 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
 
     uintptr_t best_candidate = 0;
     int best_score = 0;
+    // Secondary: ssl_verify_peer_cert — dispatches to custom_verify or x509 path.
+    // Dart uses SSL_CTX_set_custom_verify which bypasses ssl_crypto_x509_session_verify_cert_chain.
+    // ssl_verify_peer_cert calls the custom callback via BLR (indirect function pointer call).
+    uintptr_t best_peer_candidate = 0;
+    int best_peer_score = 0;
 
     for (uint32_t i = 0; i < fde_count && i < 100000; i++) {
         uintptr_t entry_ptr = (uintptr_t)(table + i * 8);
-        // Bounds check: don't read past end of EH frame mapping
         if (entry_ptr + 8 > table_end) break;
 
         int32_t pc_rel = *(int32_t*)entry_ptr;
         uintptr_t entry_vaddr = table_vaddr + i * 8;
         uintptr_t func_addr = entry_vaddr + pc_rel;
 
-        // Must be strictly within .text
         if (func_addr < text_start || func_addr >= text_end) continue;
 
-        // Get function size from next entry — with bounds check
         uintptr_t func_end = text_end;
         uintptr_t next_entry_ptr = entry_ptr + 8;
         if (i + 1 < fde_count && next_entry_ptr + 8 <= table_end) {
@@ -141,17 +143,17 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
                 func_end = next_addr;
         }
         uint32_t func_size = (uint32_t)(func_end - func_addr);
-        // Clamp to stay inside .text
         if (func_addr + func_size > text_end)
             func_size = (uint32_t)(text_end - func_addr);
 
-        // ssl_crypto_x509_session_verify_cert_chain is 150-600 bytes
-        if (func_size < 100 || func_size > 800) continue;
+        if (func_size < 60 || func_size > 800) continue;
 
-        // Score this function
         int score = 0;
         int bl_count = 0;
+        int blr_count = 0;   // indirect calls via register (function pointer)
+        int early_cbz_ptr = 0; // CBZ/CBNZ on 64-bit reg in first 20 insns (null checks)
         bool has_ret0 = false, has_ret1 = false;
+        bool has_frame = false;
 
         uint32_t* code = (uint32_t*)func_addr;
         uint32_t n_insns = func_size / 4;
@@ -159,17 +161,21 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
         for (uint32_t j = 0; j < n_insns; j++) {
             uint32_t instr = code[j];
 
-            // BL (branch-link / call)
+            // BL (direct call)
             if ((instr & 0xFC000000) == 0x94000000) bl_count++;
+
+            // BLR Xn (indirect call via register = function pointer)
+            if ((instr & 0xFFFFFC1F) == 0xD63F0000) blr_count++;
+
+            // CBZ/CBNZ on 64-bit register (pointer null check) in first 20 insns
+            if (j < 20 && ((instr >> 24) == 0xB4 || (instr >> 24) == 0xB5))
+                early_cbz_ptr++;
 
             // RET
             if (instr == 0xD65F03C0 && j > 0) {
                 uint32_t prev = code[j-1];
-                // MOVZ W0, #0  or  MOV W0, WZR
                 if (prev == 0x52800000 || prev == 0x2A1F03E0) has_ret0 = true;
-                // MOVZ W0, #1
                 if (prev == 0x52800020) has_ret1 = true;
-                // Also check 2 instructions back
                 if (j > 1) {
                     uint32_t prev2 = code[j-2];
                     if (prev2 == 0x52800000 || prev2 == 0x2A1F03E0) has_ret0 = true;
@@ -178,24 +184,47 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
             }
         }
 
-        if (has_ret0) score += 10;
-        if (has_ret1) score += 10;
-        if (bl_count >= 3) score += 5;
-        if (bl_count >= 5) score += 5;
-        if (func_size >= 150 && func_size <= 500) score += 3;
+        // STP X29, X30, [SP, #-N]!  — standard non-leaf function prologue
+        if (n_insns > 0 && (code[0] & 0xFFC07FFF) == 0xA9007BFD) has_frame = true;
 
-        // The function takes (SSL_SESSION*, SSL_HANDSHAKE*, uint8_t*)
-        // First instruction often loads from X0 (session->x509_chain)
-        if (n_insns > 0) {
-            uint32_t first = code[0];
-            // LDR X8, [X0, #N]  or similar load from X0
-            if ((first & 0xFFC0001F) == 0xF9400008 ||
-                (first & 0xFFC0001F) == 0xB9400008) score += 2;
+        // --- Primary scoring: ssl_crypto_x509_session_verify_cert_chain ---
+        // Large function (100-800 bytes), many BL calls, returns 0 and 1 explicitly.
+        if (func_size >= 100) {
+            if (has_ret0) score += 10;
+            if (has_ret1) score += 10;
+            if (bl_count >= 3) score += 5;
+            if (bl_count >= 5) score += 5;
+            if (func_size >= 150 && func_size <= 500) score += 3;
+            if (n_insns > 0) {
+                uint32_t first = code[0];
+                if ((first & 0xFFC0001F) == 0xF9400008 ||
+                    (first & 0xFFC0001F) == 0xB9400008) score += 2;
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_candidate = func_addr;
+            }
         }
 
-        if (score > best_score) {
-            best_score = score;
-            best_candidate = func_addr;
+        // --- Secondary scoring: ssl_verify_peer_cert ---
+        // Dispatches to custom_verify (via BLR function pointer) or x509 path.
+        // Dart registers custom_verify via SSL_CTX_set_custom_verify, bypassing
+        // ssl_crypto_x509_session_verify_cert_chain entirely.
+        // Characteristics: shorter (80-450 bytes), has BLR, has early CBZ pointer checks,
+        // has stack frame (non-leaf), few direct BL calls.
+        if (func_size >= 80 && func_size <= 450 && has_frame && blr_count >= 1) {
+            int peer_score = 0;
+            if (has_ret0)      peer_score += 10;
+            if (blr_count >= 1) peer_score += 15;
+            if (blr_count <= 2) peer_score += 5;  // exactly 1-2 indirect calls
+            if (early_cbz_ptr >= 1) peer_score += 10;
+            if (early_cbz_ptr >= 2) peer_score += 5;
+            if (bl_count <= 3)  peer_score += 5;
+            if (func_size >= 100 && func_size <= 350) peer_score += 5;
+            if (peer_score > best_peer_score) {
+                best_peer_score = peer_score;
+                best_peer_candidate = func_addr;
+            }
         }
     }
 
@@ -203,6 +232,24 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
         LOGI("Best SSL verify candidate: 0x%lx (score=%d, offset=0x%lx)",
              best_candidate, best_score, best_candidate - base);
     }
+    if (best_peer_candidate && best_peer_candidate != best_candidate) {
+        LOGI("Best ssl_verify_peer_cert candidate: 0x%lx (score=%d, offset=0x%lx)",
+             best_peer_candidate, best_peer_score, best_peer_candidate - base);
+    }
+
+    // Patch ssl_verify_peer_cert first (more likely to be on Dart's code path).
+    // Then patch ssl_crypto_x509_session_verify_cert_chain as a fallback.
+    if (best_peer_candidate && best_peer_candidate != best_candidate && best_peer_score >= 35) {
+        if (make_writable((void*)best_peer_candidate, 8)) {
+            write_ret_zero((void*)best_peer_candidate);
+            make_executable((void*)best_peer_candidate, 8);
+            LOGI("Patched ssl_verify_peer_cert at 0x%lx (offset=0x%lx)",
+                 best_peer_candidate, best_peer_candidate - base);
+        } else {
+            LOGE("mprotect failed for ssl_verify_peer_cert");
+        }
+    }
+
     return best_candidate;
 }
 

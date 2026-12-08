@@ -252,18 +252,30 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
     // Apply secondary patch: ssl_verify_peer_cert must return 0 (ssl_verify_ok).
     // Dart uses SSL_CTX_set_custom_verify which invokes ssl_verify_peer_cert instead of
     // ssl_crypto_x509_session_verify_cert_chain, so we must patch both.
-    if (best_peer_candidate && best_peer_candidate != best_candidate) {
-        LOGI("Patching ssl_verify_peer_cert at 0x%lx (score=%d, offset=0x%lx)",
-             best_peer_candidate, best_peer_score, best_peer_candidate - base);
-        if (!make_writable((void*)best_peer_candidate, 8)) {
-            LOGE("mprotect failed for ssl_verify_peer_cert at 0x%lx", best_peer_candidate);
+    // Safety gates: require score >= 50 AND a standard ARM64 non-leaf prologue
+    // (STP x29, x30, [sp, #imm]) to avoid patching the wrong function.
+    // Mask 0xFF007FFF: byte3=0xA9 (64-bit STP), bits14-0=0x7BFD (Rt2=x30, Rn=sp, Rt=x29).
+    if (best_peer_candidate && best_peer_candidate != best_candidate && best_peer_score >= 50) {
+        uint32_t prologue = *(uint32_t*)best_peer_candidate;
+        bool valid_prologue = ((prologue & 0xFF007FFF) == 0xA9007BFD);
+        LOGI("ssl_verify_peer_cert candidate: score=%d prologue=0x%08x valid=%d",
+             best_peer_score, prologue, (int)valid_prologue);
+        if (!valid_prologue) {
+            LOGE("ssl_verify_peer_cert prologue check failed — skipping patch to avoid crash");
         } else {
-            write_ret_zero((void*)best_peer_candidate);
-            make_executable((void*)best_peer_candidate, 8);
-            LOGI("ssl_verify_peer_cert patched OK (offset=0x%lx)", best_peer_candidate - base);
+            LOGI("Patching ssl_verify_peer_cert at 0x%lx (offset=0x%lx)",
+                 best_peer_candidate, best_peer_candidate - base);
+            if (!make_writable((void*)best_peer_candidate, 8)) {
+                LOGE("mprotect failed for ssl_verify_peer_cert at 0x%lx", best_peer_candidate);
+            } else {
+                write_ret_zero((void*)best_peer_candidate);
+                make_executable((void*)best_peer_candidate, 8);
+                LOGI("ssl_verify_peer_cert patched OK (offset=0x%lx)", best_peer_candidate - base);
+            }
         }
     } else {
-        LOGE("ssl_verify_peer_cert candidate not found — Dart custom_verify path unpatched");
+        LOGI("ssl_verify_peer_cert: score=%d (need >=50) — skipping patch, logging candidate for tuning",
+             best_peer_score);
     }
 
     return best_candidate;

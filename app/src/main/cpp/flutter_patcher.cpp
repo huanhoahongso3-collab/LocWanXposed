@@ -34,6 +34,17 @@ static void write_ret_one(void* target) {
     __builtin___clear_cache((char*)target, (char*)target + sizeof(patch));
 }
 
+// ssl_verify_peer_cert returns ssl_verify_result_t: 0=ok, 1=invalid, 2=retry.
+// Patch it to return 0 so Dart's custom_verify path accepts any cert including our proxy cert.
+static void write_ret_zero(void* target) {
+    uint32_t patch[2] = {
+        0x52800000, // MOV W0, #0  — ssl_verify_peer_cert returns 0 = ssl_verify_ok
+        0xD65F03C0  // RET
+    };
+    memcpy(target, patch, sizeof(patch));
+    __builtin___clear_cache((char*)target, (char*)target + sizeof(patch));
+}
+
 // Get base address of a loaded .so from /proc/self/maps
 static uintptr_t get_module_base(const char* name) {
     char line[512];
@@ -238,10 +249,22 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
              best_peer_candidate, best_peer_score, best_peer_candidate - base);
     }
 
-    // NOTE: Secondary ssl_verify_peer_cert patch disabled — heuristic score=35
-    // is not reliable enough and patching the wrong function corrupts Dart state.
-    // The primary ssl_crypto_x509 patch covers the x509 path.
-    // We handle Dart's custom_verify path differently (see proxy cert approach).
+    // Apply secondary patch: ssl_verify_peer_cert must return 0 (ssl_verify_ok).
+    // Dart uses SSL_CTX_set_custom_verify which invokes ssl_verify_peer_cert instead of
+    // ssl_crypto_x509_session_verify_cert_chain, so we must patch both.
+    if (best_peer_candidate && best_peer_candidate != best_candidate) {
+        LOGI("Patching ssl_verify_peer_cert at 0x%lx (score=%d, offset=0x%lx)",
+             best_peer_candidate, best_peer_score, best_peer_candidate - base);
+        if (!make_writable((void*)best_peer_candidate, 8)) {
+            LOGE("mprotect failed for ssl_verify_peer_cert at 0x%lx", best_peer_candidate);
+        } else {
+            write_ret_zero((void*)best_peer_candidate);
+            make_executable((void*)best_peer_candidate, 8);
+            LOGI("ssl_verify_peer_cert patched OK (offset=0x%lx)", best_peer_candidate - base);
+        }
+    } else {
+        LOGW("ssl_verify_peer_cert candidate not found — Dart custom_verify path unpatched");
+    }
 
     return best_candidate;
 }

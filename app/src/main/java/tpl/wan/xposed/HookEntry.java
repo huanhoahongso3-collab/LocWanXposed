@@ -35,14 +35,16 @@ public class HookEntry implements IXposedHookLoadPackage {
         // connect() hook fires ~500ms later; proxy must be ready before first connection.
         new Thread(MemberMeProxy::startProxy, "locwan-proxy").start();
 
-        // Patch BoringSSL + install connect() GOT hook after 300ms
-        // (flutter engine needs to fully map libflutter.so first).
+        // Poll until libflutter.so is mapped and patched (max 2s, every 50ms).
+        // libflutter.so loads at ~200-500ms after app start; Flutter connects
+        // at ~600ms, so we need the hook installed before that.
         new Thread(() -> {
-            try { Thread.sleep(600); } catch (InterruptedException ignored) {}
-            FlutterPatcher.patch();
-            if (!FlutterPatcher.isPatched()) {
-                Log.w(TAG, "BoringSSL patch failed — /member/me hook inactive");
+            for (int i = 0; i < 40; i++) {
+                try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                FlutterPatcher.patch();
+                if (FlutterPatcher.isPatched()) return;
             }
+            Log.w(TAG, "BoringSSL patch failed after 2s — /member/me hook inactive");
         }, "locwan-patcher").start();
     }
 }

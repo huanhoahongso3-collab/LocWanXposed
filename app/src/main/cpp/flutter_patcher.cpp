@@ -2,6 +2,8 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -204,6 +206,106 @@ static uintptr_t find_ssl_verify_via_ehframe(uintptr_t base, size_t map_size) {
     return best_candidate;
 }
 
+// --- connect() GOT hook (redirects port 443 → 127.0.0.1:19443) ---
+
+static int (*real_connect)(int, const struct sockaddr*, socklen_t) = nullptr;
+
+static int my_connect(int sockfd, const struct sockaddr* addr, socklen_t addrlen) {
+    if (addr) {
+        if (addr->sa_family == AF_INET) {
+            const struct sockaddr_in* sin = (const struct sockaddr_in*)addr;
+            if (ntohs(sin->sin_port) == 443) {
+                LOGI("Intercepting connect() port 443 → 127.0.0.1:19443");
+                struct sockaddr_in proxy = {};
+                proxy.sin_family = AF_INET;
+                proxy.sin_port = htons(19443);
+                proxy.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                return real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+            }
+        } else if (addr->sa_family == AF_INET6) {
+            const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)addr;
+            if (ntohs(sin6->sin6_port) == 443) {
+                LOGI("Intercepting connect6() port 443 → ::1:19443");
+                struct sockaddr_in6 proxy = {};
+                proxy.sin6_family = AF_INET6;
+                proxy.sin6_port = htons(19443);
+                proxy.sin6_addr = in6addr_loopback;
+                return real_connect(sockfd, (struct sockaddr*)&proxy, sizeof(proxy));
+            }
+        }
+    }
+    return real_connect(sockfd, addr, addrlen);
+}
+
+// Find an imported symbol's GOT entry using the library's DYNAMIC section.
+// Works at runtime since PT_DYNAMIC is always mapped (unlike section headers).
+static void** find_got_entry_dynamic(uintptr_t base, const char* sym_name) {
+    auto* ehdr = (Elf64_Ehdr*)base;
+    auto* phdr = (Elf64_Phdr*)(base + ehdr->e_phoff);
+
+    Elf64_Dyn* dyn = nullptr;
+    for (int i = 0; i < ehdr->e_phnum; i++) {
+        if (phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (Elf64_Dyn*)(base + phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) { LOGE("No PT_DYNAMIC"); return nullptr; }
+
+    Elf64_Rela* jmprel  = nullptr;
+    size_t      pltrelsz = 0;
+    Elf64_Sym*  symtab  = nullptr;
+    char*       strtab  = nullptr;
+
+    for (Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; d++) {
+        switch (d->d_tag) {
+            case DT_JMPREL:   jmprel   = (Elf64_Rela*)(base + d->d_un.d_ptr); break;
+            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val;                        break;
+            case DT_SYMTAB:   symtab   = (Elf64_Sym*)(base  + d->d_un.d_ptr); break;
+            case DT_STRTAB:   strtab   = (char*)(base        + d->d_un.d_ptr); break;
+        }
+    }
+    if (!jmprel || !symtab || !strtab || pltrelsz == 0) {
+        LOGE("DYNAMIC missing JMPREL/SYMTAB/STRTAB");
+        return nullptr;
+    }
+
+    size_t count = pltrelsz / sizeof(Elf64_Rela);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t sym_idx = ELF64_R_SYM(jmprel[i].r_info);
+        const char* name = strtab + symtab[sym_idx].st_name;
+        if (strcmp(name, sym_name) == 0) {
+            void** got = (void**)(base + jmprel[i].r_offset);
+            LOGI("GOT '%s' @ base+0x%lx (slot=%p cur=%p)",
+                 sym_name, jmprel[i].r_offset, (void*)got, *got);
+            return got;
+        }
+    }
+    LOGE("'%s' not in PLT", sym_name);
+    return nullptr;
+}
+
+static bool hook_connect(uintptr_t base) {
+    real_connect = (int (*)(int, const struct sockaddr*, socklen_t))
+                       dlsym(RTLD_DEFAULT, "connect");
+    if (!real_connect) { LOGE("dlsym(connect) failed"); return false; }
+
+    void** got = find_got_entry_dynamic(base, "connect");
+    if (!got) return false;
+
+    uintptr_t pg = (uintptr_t)got & ~((uintptr_t)getpagesize() - 1);
+    if (mprotect((void*)pg, (size_t)getpagesize(), PROT_READ | PROT_WRITE) != 0) {
+        LOGE("mprotect GOT failed");
+        return false;
+    }
+    *got = (void*)&my_connect;
+    mprotect((void*)pg, (size_t)getpagesize(), PROT_READ); // restore relro
+    LOGI("connect() GOT hook installed");
+    return true;
+}
+
+// --- JNI entry ---
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_tpl_wan_xposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
     // Get libflutter.so base from /proc/self/maps
@@ -254,5 +356,10 @@ Java_tpl_wan_xposed_FlutterPatcher_findAndPatch(JNIEnv*, jclass) {
     make_executable(target, 8);
 
     LOGI("Patched ssl_crypto_x509_session_verify_cert_chain at %p", target);
+
+    // Hook connect() in libflutter.so GOT to redirect port 443 → 127.0.0.1:19443.
+    // Best-effort: failure is logged but doesn't fail the overall patch.
+    hook_connect(base);
+
     return (jlong)((uintptr_t)target - base); // return offset for logging
 }
